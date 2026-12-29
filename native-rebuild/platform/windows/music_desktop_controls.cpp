@@ -8,8 +8,10 @@
 #include "platform/windows/music_provider_http.h"
 #endif
 #include "platform/windows/widget_ui/direct_write_tooltip.h"
+#include "platform/windows/lume_window_ids.h"
 
 #include <windowsx.h>
+#include <shellapi.h>
 #ifdef __MINGW32__
 // WIDL 11.5 emits both BYTE and boolean as IReference<unsigned char>.
 // SMTC uses neither boxed type; suppress only the unused BYTE specialization.
@@ -43,8 +45,12 @@ namespace Streams = ABI::Windows::Storage::Streams;
 using Microsoft::WRL::ComPtr;
 using Action = ui::MusicAction;
 constexpr UINT kDrain = WM_APP + 0x6d1;
+constexpr UINT kCustomCenterChooseCommand = LumeWidgetMenu::PanelActionCommand;
+constexpr UINT kCustomCenterClearCommand = LumeWidgetMenu::PanelActionCommand + 1;
 constexpr wchar_t kMediaOwner[] = L"LumeMusicSMTCOwner";
 constexpr std::size_t kArtworkLimit = 2800000;
+constexpr std::uint64_t kMaxCustomImageBytes = 20ull * 1024 * 1024;
+constexpr std::uint64_t kMaxCustomImagePixels = 64ull * 1024 * 1024;
 constexpr std::size_t kMaxPending = 32;
 
 std::wstring Wide(const std::string& input, std::size_t max = 1024) {
@@ -78,7 +84,7 @@ struct Layout {
 };
 
 Layout Arrange(float w, float h, int style = 1) {
-    if(style==2||style==3) {
+    if(style>=2&&style<=4) {
         const float design=style==2?190.f:400.f,designHeight=190.f;
         const float k=std::min(w/design,h/designHeight);
         const float ox=(w-design*k)/2,oy=(h-designHeight*k)/2;
@@ -140,6 +146,24 @@ void Ellipsis(WidgetCanvas& canvas, const std::wstring& text, WidgetRect rect,
         value = value.substr(0, low)+L"\u2026";
     }
     canvas.Text(value, rect, size, 0xffffff, alpha, bold,align);
+}
+
+void EllipsisGradient(WidgetCanvas& canvas, const std::wstring& text, WidgetRect rect,
+                      float size, std::uint32_t startRgb, std::uint32_t midRgb, std::uint32_t endRgb,
+                      float alpha, WidgetTextWeight weight = WidgetTextWeight::Normal,
+                      WidgetTextAlign align = WidgetTextAlign::Left, float shadowAlpha = .22f) {
+    auto value = text;
+    if (canvas.MeasureText(value, size, weight) > rect.width) {
+        std::size_t low = 0, high = value.size();
+        while (low < high) {
+            const auto mid = (low + high + 1) / 2;
+            if (canvas.MeasureText(value.substr(0, mid) + L"\u2026", size, weight) <= rect.width) low = mid;
+            else high = mid - 1;
+        }
+        if (low && value[low - 1] >= 0xd800 && value[low - 1] <= 0xdbff) --low;
+        value = value.substr(0, low) + L"\u2026";
+    }
+    canvas.ColorGradientText(value, rect, size, startRgb, midRgb, endRgb, alpha, weight, align, shadowAlpha);
 }
 
 void Triangle(WidgetCanvas& canvas, float cx, float cy, float width, float height,
@@ -332,6 +356,64 @@ std::shared_ptr<const WidgetBitmap> DecodeCover(const std::vector<BYTE>& bytes) 
     return bitmap;
 }
 
+std::shared_ptr<const WidgetBitmap> DecodeCoverFile(const std::wstring& path) {
+    if (path.empty() || path.size() > 32767 || path.find(L'\0') != std::wstring::npos) return {};
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    std::vector<BYTE> bytes;
+    bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 &&
+        static_cast<std::uint64_t>(size.QuadPart) <= kMaxCustomImageBytes;
+    if (ok) {
+        bytes.resize(static_cast<std::size_t>(size.QuadPart));
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(bytes.size() - offset, 1u << 20));
+            DWORD read = 0;
+            if (!ReadFile(file, bytes.data() + offset, chunk, &read, nullptr) || !read) {
+                ok = false;
+                break;
+            }
+            offset += read;
+        }
+    }
+    CloseHandle(file);
+    if (!ok || bytes.empty()) return {};
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICBitmapClipper> clip;
+    ComPtr<IWICBitmapScaler> scale;
+    ComPtr<IWICFormatConverter> convert;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(factory.GetAddressOf()))) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromMemory(bytes.data(), static_cast<DWORD>(bytes.size()))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) ||
+        !w || !h || w > 16384 || h > 16384 ||
+        static_cast<std::uint64_t>(w) * h > kMaxCustomImagePixels) return {};
+    const auto side = std::min(w, h);
+    WICRect crop{static_cast<INT>((w-side)/2), static_cast<INT>((h-side)/2),
+                 static_cast<INT>(side), static_cast<INT>(side)};
+    const auto output = std::min(256u, side);
+    if (FAILED(factory->CreateBitmapClipper(&clip)) || FAILED(clip->Initialize(frame.Get(), &crop)) ||
+        FAILED(factory->CreateBitmapScaler(&scale)) ||
+        FAILED(scale->Initialize(clip.Get(), output, output, WICBitmapInterpolationModeFant)) ||
+        FAILED(factory->CreateFormatConverter(&convert)) ||
+        FAILED(convert->Initialize(scale.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+            nullptr, 0, WICBitmapPaletteTypeCustom))) return {};
+    auto bitmap = std::make_shared<WidgetBitmap>();
+    bitmap->width = bitmap->height = output;
+    bitmap->pixels.resize(static_cast<std::size_t>(output)*output);
+    if (FAILED(convert->CopyPixels(nullptr, output*4, output*output*4,
+        reinterpret_cast<BYTE*>(bitmap->pixels.data())))) return {};
+    return bitmap;
+}
+
 struct PendingCommand { Action action; double position; std::uint64_t generation; };
 struct MediaInbox {
     std::mutex mutex;
@@ -476,19 +558,37 @@ struct MusicDesktopControls::Impl {
     {
         WidgetWindowPorts ports;
         ports.glassScope = lume::platform::windows::glass_scope::Music;
-        ports.supportsNoMaterial = false;
+        ports.supportsNoMaterial = true;
         ports.createLabel = L"新建音乐";  // Sends WidgetAction::Create.
         ports.draw = [this](WidgetCanvas& canvas, float w, float h) { Draw(canvas, w, h); };
         ports.interactiveAt = [this](float x, float y) { return Hit(x, y) >= 0; };
         ports.event = [this](HWND hwnd, UINT msg, WPARAM w, LPARAM l) { return Input(hwnd, msg, w, l); };
         ports.contentVisibilityChanged = [this](bool) { UpdateVinylTimer(); };
         ports.menu = [this](HWND hwnd,POINT at,const widget::Preferences& value) {
-            return LumeWidgetMenu::ShowPanel(hwnd,at,{},
-                L"音乐样式",{L"标准",L"黑胶唱片",L"横版唱片"},prefs.style,
-                value.frosted,value.locked,L"新建音乐",false,true,value.acrylic);
+            std::vector<LumeWidgetMenu::PanelEntry> actions;
+            if (prefs.style == 4) {
+                actions.push_back({L"更换唱片图片…", LumeWidgetMenu::PanelIcon::None, kCustomCenterChooseCommand});
+                if (!customCoverPath.empty())
+                    actions.push_back({L"恢复默认封面", LumeWidgetMenu::PanelIcon::Reset, kCustomCenterClearCommand});
+            }
+            return LumeWidgetMenu::ShowPanel(hwnd,at,actions,
+                L"音乐样式",{L"标准",L"黑胶唱片",L"横版唱片",L"自定义唱片"},prefs.style,
+                value.frosted,value.locked,L"新建音乐",value.transparent,true,value.acrylic);
         };
         ports.command = [this](UINT command,const widget::Preferences&) {
-            if(command<LumeWidgetMenu::PanelStyleCommand||command>LumeWidgetMenu::PanelStyleCommand+2)return;
+            if (command == kCustomCenterChooseCommand) {
+                if (const auto choose = customCenterChoose) {
+                    try { choose(window->Handle()); } catch (...) {}
+                }
+                return;
+            }
+            if (command == kCustomCenterClearCommand) {
+                if (const auto clear = customCenterClear) {
+                    try { clear(); } catch (...) {}
+                }
+                return;
+            }
+            if(command<LumeWidgetMenu::PanelStyleCommand||command>LumeWidgetMenu::PanelStyleCommand+3)return;
             const auto style=static_cast<int>(command-LumeWidgetMenu::PanelStyleCommand)+1;
             if(const auto select=styleHandler){select(style);return;}
             auto next=prefs;
@@ -501,7 +601,8 @@ struct MusicDesktopControls::Impl {
         };
         ports.action = [this](WidgetAction action, const widget::Preferences& bounds) {
             const auto request = materialHandler;
-            if (request && (action == WidgetAction::Liquid || action == WidgetAction::Frosted || action == WidgetAction::Acrylic)) {
+            if (request && (action == WidgetAction::Liquid || action == WidgetAction::Frosted ||
+                            action == WidgetAction::Acrylic || action == WidgetAction::Transparent)) {
                 try { request(action, window->Handle()); } catch (...) {}
                 return;
             }
@@ -509,7 +610,8 @@ struct MusicDesktopControls::Impl {
             switch (action) {
             case WidgetAction::Close: Hide(); break;
             case WidgetAction::Lock: prefs.locked = !prefs.locked; window->Configure(prefs); break;
-            case WidgetAction::Liquid: case WidgetAction::Frosted: case WidgetAction::Acrylic:
+            case WidgetAction::Liquid: case WidgetAction::Frosted: case WidgetAction::Acrylic: case WidgetAction::Transparent:
+                prefs.transparent = action == WidgetAction::Transparent;
                 prefs.frosted = action == WidgetAction::Frosted;
                 prefs.acrylic = action == WidgetAction::Acrylic;
                 window->Configure(prefs);
@@ -608,13 +710,22 @@ struct MusicDesktopControls::Impl {
             KillTimer(window->Handle(),VinylTimer);vinylTimer=false;
         }
     }
+    void UpdateDropTarget() {
+        if (!window) return;
+        const HWND hwnd = window->Handle();
+        if (!hwnd) return;
+        const bool accept = !stopped && prefs.style == 4;
+        DragAcceptFiles(hwnd, accept ? TRUE : FALSE);
+        if (accept) SetPropW(hwnd, lume::window_ids::FileDropProp, reinterpret_cast<HANDLE>(1));
+        else RemovePropW(hwnd, lume::window_ids::FileDropProp);
+    }
     bool Configure(const widget::Preferences& next) {
         if(stopped||!widget::Valid(next,MusicDesktopControls::Limits))return false;
         const auto old=prefs;prefs=next;
         if(old.style!=next.style)CancelGesture();
         if(!window->Configure(next)){prefs=old;return false;}
         BOOL enabled=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);motion=enabled!=FALSE;
-        UpdateVinylTimer();UpdateTooltips();return true;
+        UpdateVinylTimer();UpdateDropTarget();UpdateTooltips();return true;
     }
     void Update(const music::MusicSnapshot& snapshot, std::wstring lyric) {
         if (stopped) return;
@@ -726,6 +837,7 @@ struct MusicDesktopControls::Impl {
                 }
             }
         }
+        UpdateDropTarget();
         UpdateTooltips();
 #ifndef LUME_SYSTEM_MEDIA_ONLY
         if (state.hasTrack && artworkData.empty()) {
@@ -773,13 +885,19 @@ struct MusicDesktopControls::Impl {
         if (window->Handle()) prefs = window->PreferredBounds();
         prefs.enabled = false;
         if (tooltip) { DestroyWindow(tooltip); tooltip = nullptr; }
-        if (window->Handle()) RemoveWindowSubclass(window->Handle(), WidgetProc, 1);
+        if (window->Handle()) {
+            DragAcceptFiles(window->Handle(), FALSE);
+            RemovePropW(window->Handle(), lume::window_ids::FileDropProp);
+            RemoveWindowSubclass(window->Handle(), WidgetProc, 1);
+        }
         window->Stop();
 #ifndef LUME_SYSTEM_MEDIA_ONLY
         coverWorker.Cancel();
 #endif
         coverBytes.clear();
-        cover.reset(); coverAttempted = false; focus = -1; hover = -1;
+        cover.reset(); coverAttempted = false;
+        customCover.reset(); customCoverAttempted = false;
+        focus = -1; hover = -1;
     }
     void Disable() {
         {
@@ -951,7 +1069,7 @@ struct MusicDesktopControls::Impl {
         case 0: return state.canPrevious;
         case 1: return state.canToggle;
         case 2: return state.canNext;
-        case 3: return prefs.style!=3&&state.canSeek;
+        case 3: return prefs.style<3&&state.canSeek;
         default: return false;
         }
     }
@@ -990,6 +1108,25 @@ struct MusicDesktopControls::Impl {
         if(msg==WM_SETTINGCHANGE) {
             BOOL enabled=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);
             motion=enabled!=FALSE;UpdateVinylTimer();return {};
+        }
+        if (msg == WM_DROPFILES) {
+            if (prefs.style == 4 && customCenterDrop) {
+                const auto drop = reinterpret_cast<HDROP>(w);
+                const UINT length = DragQueryFileW(drop, 0, nullptr, 0);
+                std::wstring path;
+                if (length > 0 && length < 32767) {
+                    path.resize(length);
+                    const UINT copied = DragQueryFileW(drop, 0, path.data(), length + 1);
+                    if (copied != length) path.clear();
+                }
+                DragFinish(drop);
+                if (!path.empty()) {
+                    const auto callback = customCenterDrop;
+                    try { callback(path); } catch (...) {}
+                }
+                return 0;
+            }
+            return {};
         }
         if (msg == WM_SIZE || msg == WM_DPICHANGED) { UpdateTooltips(); return {}; }
         const auto dpi = std::max(1u, GetDpiForWindow(hwnd));
@@ -1075,7 +1212,14 @@ struct MusicDesktopControls::Impl {
             cover = DecodeCover(artworkData.empty() ? coverBytes : ArtworkBytes(artworkData));
             coverAttempted = true;
         }
-        if(prefs.style==2||prefs.style==3){DrawVinyl(canvas,w,h,layout);return;}
+        if(prefs.style>=2&&prefs.style<=4){
+            if(prefs.style==4&&!customCoverAttempted){
+                customCover=customCoverPath.empty()?nullptr:DecodeCoverFile(customCoverPath);
+                customCoverAttempted=true;
+            }
+            DrawVinyl(canvas,w,h,layout);
+            return;
+        }
         const auto art = layout.artwork;
         canvas.Rounded(art, 6, 0xffffff, .08f);
         if (cover) canvas.ImageBitmap(cover, art);
@@ -1124,15 +1268,28 @@ struct MusicDesktopControls::Impl {
         const double position=seeking?preview:state.position;
         const float progress=state.positionKnown&&state.duration>0 ?
             static_cast<float>(std::clamp(position/state.duration,0.0,1.0)) : 0.f;
-        DrawVinylRecord(c,art,k,{cover,progress,vinylDegrees,square,state.hasTrack,state.playing});
-        Ellipsis(c,state.title.empty()?L"暂无播放":state.title,layout.title,layout.titleSize,1,false,
-            square?WidgetTextAlign::Center:WidgetTextAlign::Left);
-        Ellipsis(c,state.hasTrack?(square&&!state.lyric.empty()?state.lyric:
-            (state.artist.empty()?state.album:state.artist)):L"",layout.artist,layout.artistSize,.72f,false,
-            square?WidgetTextAlign::Center:WidgetTextAlign::Left);
-        if(!square)
-            Ellipsis(c,state.hasTrack?(state.lyric.empty()?L"暂无歌词":state.lyric):L"",
-                layout.lyric,11*k,.83f,false);
+        const bool useCustomCenter=prefs.style==4&&(!state.hasTrack||state.playing);
+        const auto& discCover=(useCustomCenter&&customCover)?customCover:cover;
+        DrawVinylRecord(c,art,k,{discCover,progress,vinylDegrees,square,state.hasTrack,state.playing});
+        if(prefs.style==4) {
+            EllipsisGradient(c,state.title.empty()?L"暂无播放":state.title,layout.title,layout.titleSize,
+                0x1a6bff,0x8e3cf7,0xff2e55,1.f,WidgetTextWeight::Medium,WidgetTextAlign::Left,.24f);
+            EllipsisGradient(c,state.hasTrack?(state.artist.empty()?state.album:state.artist):L"",
+                layout.artist,layout.artistSize,0x2b62cc,0x8242b8,0xdc3d5e,.86f,
+                WidgetTextWeight::Normal,WidgetTextAlign::Left,.15f);
+            EllipsisGradient(c,state.hasTrack?(state.lyric.empty()?L"暂无歌词":state.lyric):L"",
+                layout.lyric,11*k,0x2575ff,0x9b3eeb,0xff3b5c,.94f,
+                WidgetTextWeight::Normal,WidgetTextAlign::Left,.18f);
+        } else {
+            Ellipsis(c,state.title.empty()?L"暂无播放":state.title,layout.title,layout.titleSize,1,false,
+                square?WidgetTextAlign::Center:WidgetTextAlign::Left);
+            Ellipsis(c,state.hasTrack?(square&&!state.lyric.empty()?state.lyric:
+                (state.artist.empty()?state.album:state.artist)):L"",layout.artist,layout.artistSize,.72f,false,
+                square?WidgetTextAlign::Center:WidgetTextAlign::Left);
+            if(!square)
+                Ellipsis(c,state.hasTrack?(state.lyric.empty()?L"暂无歌词":state.lyric):L"",
+                    layout.lyric,11*k,.83f,false);
+        }
         const auto labels=TimelineLabels(state.percentage,state.positionKnown,position,state.duration);
         const auto total=TimelineLabels(state.percentage,false,0,state.duration).remaining;
         if(square) {
@@ -1158,6 +1315,9 @@ struct MusicDesktopControls::Impl {
     WidgetHandler widgetHandler;
     MaterialHandler materialHandler;
     std::function<void(int)> styleHandler;
+    std::function<void(HWND)> customCenterChoose;
+    std::function<void()> customCenterClear;
+    std::function<void(const std::wstring&)> customCenterDrop;
     std::unique_ptr<NativeWidgetWindow> window;
     widget::Preferences prefs = widget::Defaults(MusicDesktopControls::Limits);
     MusicDesktopState state, published;
@@ -1167,9 +1327,10 @@ struct MusicDesktopControls::Impl {
     CoverWorker coverWorker;
 #endif
     std::vector<BYTE> coverBytes;
-    std::shared_ptr<const WidgetBitmap> cover;
+    std::shared_ptr<const WidgetBitmap> cover, customCover;
+    std::wstring customCoverPath;
     std::array<std::wstring, 5> tooltipText;
-    bool coverAttempted = false, metadataDirty = true, stopped = false;
+    bool coverAttempted = false, customCoverAttempted = false, metadataDirty = true, stopped = false;
     bool seeking = false, keyboardFocus = false;
     bool vinylTimer=false,motion=true;
     float vinylDegrees=0;
@@ -1242,8 +1403,25 @@ void MusicDesktopControls::SetExternal(bool external, MusicDesktopCapabilities c
 bool MusicDesktopControls::Configure(const widget::Preferences& prefs) {
     return impl_->Configure(prefs);
 }
+bool MusicDesktopControls::IsValidCustomCenterImage(const std::wstring& path) {
+    return DecodeCoverFile(path) != nullptr;
+}
 void MusicDesktopControls::SetMaterialSelectionHandler(MaterialHandler handler) { impl_->materialHandler = std::move(handler); }
 void MusicDesktopControls::SetStyleSelectionHandler(std::function<void(int)> handler) { impl_->styleHandler = std::move(handler); }
+void MusicDesktopControls::SetCustomCenterImage(std::wstring path) {
+    if (impl_->stopped) return;
+    impl_->customCoverPath = std::move(path);
+    impl_->customCover.reset();
+    impl_->customCoverAttempted = false;
+    if (impl_->window && impl_->window->ContentVisible() && impl_->prefs.style == 4)
+        impl_->window->Paint();
+}
+void MusicDesktopControls::SetCustomCenterHandlers(std::function<void(HWND)> choose,
+        std::function<void()> clear, std::function<void(const std::wstring&)> drop) {
+    impl_->customCenterChoose = std::move(choose);
+    impl_->customCenterClear = std::move(clear);
+    impl_->customCenterDrop = std::move(drop);
+}
 void MusicDesktopControls::SetGlassScope(std::uint32_t scope) { impl_->window->SetGlassScope(scope); }
 bool MusicDesktopControls::Show() { return impl_->Show(); }
 void MusicDesktopControls::Hide() { impl_->Hide(); }

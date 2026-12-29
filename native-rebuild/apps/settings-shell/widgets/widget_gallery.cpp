@@ -72,6 +72,7 @@ const std::vector<WidgetGalleryEntry>& WidgetGalleryEntries() {
         {W::Music,1,C::Ready,Standard,3},
         {W::Music,2,C::MusicStyleVinyl,{L"黑胶唱片",L"黑膠唱片",L"Vinyl"},3},
         {W::Music,3,C::MusicStyleVinylCompact,{L"横版唱片",L"橫版唱片",L"Wide vinyl"},3},
+        {W::Music,4,C::MusicStyleVinylCustom,{L"自定义唱片",L"自訂唱片",L"Custom vinyl"},3},
         {W::Spectrum,1,C::SpectrumStylePulse,S1,3},{W::Spectrum,2,C::SpectrumStyleBlocks,S2,3},
         {W::Spectrum,3,C::SpectrumStyleWaves,S3,3},
         {W::Pomodoro,1,C::PomodoroStyleFirst,S1,2},{W::Pomodoro,2,C::PomodoroStyleLast,S2,2},

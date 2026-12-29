@@ -92,10 +92,11 @@ void CheckMusicSettings(HWND owner,const fs::path& root) {
         const auto parent=std::find_if(captured.begin(),captured.end(),[](const auto& entry){
             return entry.role==LumeWidgetMenu::Role::Style;
         });
-        Check(parent!=captured.end()&&parent->children.size()==3&&parent->children[current-1].checked&&
+        Check(parent!=captured.end()&&parent->children.size()==4&&parent->children[current-1].checked&&
             std::count_if(parent->children.begin(),parent->children.end(),[](const auto& e){return e.checked;})==1,
             "music menu always displays the actual selected style including Standard");
         Check(parent->children[2].label==L"横版唱片","music menu has the new wide vinyl name");
+        Check(parent->children[3].label==L"自定义唱片","music menu has the custom vinyl style name");
         InstallWidgetPopover("zh-CN");
         musicChoice={style-1,false,false,GetTickCount64()+4000};
         SetTimer(owner,0x7812,30,DriveMusicChoice);
@@ -160,6 +161,99 @@ void CheckMusicSettings(HWND owner,const fs::path& root) {
     Check(widgets.Initialize(widgetOptions)&&widgets.State(W::Music).at("style")=="3"&&
         widgets.State(W::Music).at("scale")==120,"updating player size does not overwrite a deferred record selection");
     widgets.Shutdown();
+    // Style 4 (custom vinyl) is available without membership and exposes image actions in its context menu.
+    {
+        const unsigned char customPng[]={
+            0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x00,0x00,0x00,0x0d,0x49,0x48,0x44,0x52,
+            0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x08,0x08,0x06,0x00,0x00,0x00,0xc4,0x0f,0xbe,
+            0x8b,0x00,0x00,0x00,0x01,0x73,0x52,0x47,0x42,0x00,0xae,0xce,0x1c,0xe9,0x00,0x00,
+            0x00,0x04,0x67,0x41,0x4d,0x41,0x00,0x00,0xb1,0x8f,0x0b,0xfc,0x61,0x05,0x00,0x00,
+            0x00,0x09,0x70,0x48,0x59,0x73,0x00,0x00,0x0e,0xc3,0x00,0x00,0x0e,0xc3,0x01,0xc7,
+            0x6f,0xa8,0x64,0x00,0x00,0x00,0x16,0x49,0x44,0x41,0x54,0x28,0x53,0x63,0xf8,0x1f,
+            0xc0,0xf0,0x1f,0x1f,0x66,0x40,0x17,0x40,0xc7,0xc3,0x43,0x01,0x00,0x1d,0x7c,0x93,
+            0x81,0x16,0xa3,0xcc,0x13,0x00,0x00,0x00,0x00,0x49,0x45,0x4e,0x44,0xae,0x42,0x60,0x82
+        };
+        const auto imagePath=root/"custom-menu-center.png";
+        {
+            std::ofstream out(imagePath,std::ios::binary);
+            out.write(reinterpret_cast<const char*>(customPng),sizeof(customPng));
+        }
+        shell::MusicDesktopSessionOptions customOptions;
+        customOptions.path=(root/"music-custom-menu.json").u8string();
+        customOptions.mediaControls=false;
+        customOptions.pickCenterImage=[imagePath](HWND)->std::optional<std::wstring>{return imagePath.wstring();};
+        shell::MusicDesktopSession custom(GetModuleHandleW(nullptr),customOptions,{},{});
+        custom.SetMembership(false,{});
+        Check(custom.Restore()&&custom.HandleMessage(
+            LR"({"version":1,"scope":"music-desktop","action":"setEnabled","value":true})").has_value()&&
+            custom.HandleMessage(
+            LR"({"version":1,"scope":"music-desktop","action":"setStyle","value":4})").has_value(),
+            "style 4 is selectable without membership");
+        auto customWindow=FindWindowW(L"LumeNativeDesktopWidget",nullptr);
+        Check(customWindow!=nullptr,"style 4 native window");
+        static std::vector<LumeWidgetMenu::Entry> captured;
+        const auto captureMenu=[&]{
+            captured.clear();
+            LumeWidgetMenu::SetWidgetPresenter([](HWND,POINT,const auto& items)->std::optional<UINT>{
+                captured=items;return 0;
+            });
+            SendMessageW(customWindow,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(customWindow),MAKELPARAM(100,100));
+            LumeWidgetMenu::SetWidgetPresenter(nullptr);
+        };
+        const auto hasLabel=[](const std::wstring& label){
+            return std::any_of(captured.begin(),captured.end(),[&](const auto& e){return e.label==label;});
+        };
+        captureMenu();
+        Check(hasLabel(L"更换唱片图片…")&&!hasLabel(L"恢复默认封面"),
+            "style 4 menu shows choose action before custom image is set");
+        LumeWidgetMenu::SetWidgetPresenter([](HWND,POINT,const auto&)->std::optional<UINT>{
+            return LumeWidgetMenu::PanelActionCommand;
+        });
+        SendMessageW(customWindow,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(customWindow),MAKELPARAM(100,100));
+        LumeWidgetMenu::SetWidgetPresenter(nullptr);
+        Check(nlohmann::json::parse(custom.State()).at("customCenter")==true,
+            "style 4 menu choose action saves custom image");
+        captureMenu();
+        Check(hasLabel(L"更换唱片图片…")&&hasLabel(L"恢复默认封面"),
+            "style 4 menu shows reset action after custom image is set");
+        LumeWidgetMenu::SetWidgetPresenter([](HWND,POINT,const auto&)->std::optional<UINT>{
+            return LumeWidgetMenu::PanelActionCommand+1;
+        });
+        SendMessageW(customWindow,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(customWindow),MAKELPARAM(100,100));
+        LumeWidgetMenu::SetWidgetPresenter(nullptr);
+        Check(nlohmann::json::parse(custom.State()).at("customCenter")==false,
+            "style 4 menu reset action clears custom image");
+        // Verify right-click "无材质" (command 7) switches and checks the material menu item.
+        LumeWidgetMenu::SetWidgetPresenter([](HWND,POINT,const auto&)->std::optional<UINT>{
+            return 7u;
+        });
+        SendMessageW(customWindow,WM_CONTEXTMENU,reinterpret_cast<WPARAM>(customWindow),MAKELPARAM(100,100));
+        LumeWidgetMenu::SetWidgetPresenter(nullptr);
+        Check(nlohmann::json::parse(custom.State()).at("material")=="none",
+            "style 4 menu no-material action persists none material");
+        captureMenu();
+        const auto matParent=std::find_if(captured.begin(),captured.end(),[](const auto& e){
+            return e.role==LumeWidgetMenu::Role::Material;
+        });
+        const bool noneChecked=matParent!=captured.end()&&std::any_of(matParent->children.begin(),matParent->children.end(),
+            [](const auto& child){return child.command==7u&&child.checked;});
+        Check(noneChecked,"material submenu marks no-material as checked");
+        custom.Shutdown();
+        std::error_code ignored;
+        fs::remove(imagePath,ignored);
+    }
+    {
+        DesktopWidgetController guestWidgets;
+        DesktopWidgetOptions guestOptions=widgetOptions;
+        guestOptions.directory=(root/"music-custom-guest").u8string();
+        guestWidgets.SetMembership(false,{});
+        Check(guestWidgets.Initialize(guestOptions)&&guestWidgets.Add(W::Music,C::MusicStyleVinylCustom)&&
+            guestWidgets.State(W::Music).at("style")=="4",
+            "guest can add style 4 custom vinyl");
+        Check(guestWidgets.SetMusicMaterial("none")&&guestWidgets.State(W::Music).at("material")=="none",
+            "music settings API accepts none material");
+        guestWidgets.Shutdown();
+    }
 }
 win::WidgetBitmap SaveWindow(HWND hwnd,const fs::path& path) {
     RECT r{};GetClientRect(hwnd,&r);
@@ -298,10 +392,11 @@ void Run(const fs::path& root) {
             }
             ++index;
         }
-        Check(components.size()==12&&index==48&&newStyles.size()==9,"all current component types and styles");
+        Check(components.size()==12&&index==49&&newStyles.size()==10,"all current component types and styles");
         win::WidgetCanvas sheet;win::WidgetBitmap image;
-        Check(sheet.Begin(1280,812,96),"new styles sheet canvas");
-        sheet.Rounded({0,0,1280,812},0,0x10151f);
+        const float sheetHeight=88+static_cast<float>((newStyles.size()+2)/3)*240+4;
+        Check(sheet.Begin(1280,sheetHeight,96),"new styles sheet canvas");
+        sheet.Rounded({0,0,1280,sheetHeight},0,0x10151f);
         sheet.Text(L"Lume  /  新增组件样式",{24,12,1100,40},24,0xf1f5ff,1,true);
         sheet.Text(L"原生绘制预览 · 天气和音乐使用示例数据 · 玻璃底板为预览背景",
             {24,52,1200,22},12,0x9daec5);

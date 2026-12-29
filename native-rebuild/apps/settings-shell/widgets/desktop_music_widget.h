@@ -23,7 +23,7 @@ public:
     bool Enabled() const { return session_.Enabled(); }
     bool Running() const { return session_.Running(); }
     std::wstring State() const { return session_.State(); }
-    std::optional<std::wstring> HandlePage(ui::PageCommand);
+    std::optional<std::wstring> HandlePage(ui::PageCommand, HWND owner = nullptr);
     std::optional<std::wstring> SetMaterial(std::string);
     std::optional<std::wstring> SetScale(int);
     void SetCreateHandler(std::function<void()> handler) { create_ = std::move(handler); }

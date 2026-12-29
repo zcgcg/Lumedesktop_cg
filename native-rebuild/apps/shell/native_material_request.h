@@ -13,6 +13,7 @@ struct NativeMaterialRequest {
     std::string id; // Exact note id; empty for the singleton music widget.
     HWND source = nullptr;
     bool acrylic = false;
+    bool transparent = false;
 };
 using NativeMaterialSelectionHandler = std::function<void(NativeMaterialRequest)>;
 }

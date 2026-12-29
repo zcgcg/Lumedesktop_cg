@@ -238,6 +238,7 @@ enum class PageCommand {
     ClockWeatherDial,
     ClockMaterialSolid, ClockPanelColor,
     SpectrumMaterialNone, SpectrumLiquidGlass, SpectrumFrostedGlass,
+    MusicStyleVinylCustom, MusicCustomCenterChoose, MusicCustomCenterClear,
 };
 
 // Only the exact, versioned page protocol is accepted; no normalization.

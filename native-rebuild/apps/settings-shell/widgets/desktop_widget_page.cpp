@@ -314,14 +314,31 @@ void DesktopWidgetPage::Builder::Music() {
     });
     Choice(Style,style,{{"1",{L"标准",L"標準",L"Standard"},C::MusicStyleStandard},
         {"2",{L"黑胶唱片",L"黑膠唱片",L"Vinyl"},C::MusicStyleVinyl},
-        {"3",{L"横版唱片",L"橫版唱片",L"Wide vinyl"},C::MusicStyleVinylCompact}});
-    rows.Choice(Material, {Tr({L"液态玻璃", L"液態玻璃", L"Liquid glass"}),
+        {"3",{L"横版唱片",L"橫版唱片",L"Wide vinyl"},C::MusicStyleVinylCompact},
+        {"4",{L"自定义唱片",L"自訂唱片",L"Custom vinyl"},C::MusicStyleVinylCustom}});
+    const auto material = settings.value("material", "liquid-glass");
+    const int materialIndex = material == "none" ? 0 : material == "frosted-glass" ? 2 : 1;
+    rows.Choice(Material, {Tr({L"无", L"無", L"None"}),
+        Tr({L"液态玻璃", L"液態玻璃", L"Liquid glass"}),
         Tr({L"磨砂玻璃", L"磨砂玻璃", L"Frosted glass"})},
-        settings.value("material", "") == "frosted-glass" ? 1 : 0, [owner = &page](int index) {
-            return owner->Commit(owner->controller_.SetMusicMaterial(index ? "frosted-glass" : "liquid-glass"));
+        materialIndex, [owner = &page](int index) {
+            const char* next = index == 0 ? "none" : index == 2 ? "frosted-glass" : "liquid-glass";
+            return owner->Commit(owner->controller_.SetMusicMaterial(next));
         });
     rows.Slider(Size, labels::Empty, labels::Empty, 80, 180, 1, std::clamp(settings.value("scale", 100), 80, 180),
         [owner = &page](int value) { return owner->Commit(owner->controller_.SetMusicScale(value)); }, Percent);
+    if (style == "4") {
+        const bool hasCustom = settings.value("customCenter", false);
+        const auto name = Wide(settings.value("customCenterName", ""));
+        rows.Group(hasCustom && !name.empty()
+            ? page.Caption(std::wstring(Tr({L"唱片中心图片", L"唱片中心圖片", L"Disc center image"})) + L"  ·  " + name)
+            : Text{L"唱片中心图片", L"唱片中心圖片", L"Disc center image"});
+        Action(hasCustom
+            ? Text{L"更换唱片图片…", L"更換唱片圖片…", L"Change disc image…"}
+            : Text{L"选择唱片图片…", L"選擇唱片圖片…", L"Choose disc image…"}, C::MusicCustomCenterChoose);
+        if (hasCustom)
+            Action({L"恢复默认封面", L"恢復預設封面", L"Reset disc image"}, C::MusicCustomCenterClear);
+    }
     CornerRadius();
 }
 

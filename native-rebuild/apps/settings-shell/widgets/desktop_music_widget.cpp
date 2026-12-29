@@ -21,7 +21,7 @@ DesktopMusicWidget::DesktopMusicWidget(HINSTANCE instance, std::string path, Not
     : session_(instance, MusicOptions(std::move(path), std::move(notify),
         [this] { if (create_) create_(); }), std::move(control), std::move(openSettings)) {}
 
-std::optional<std::wstring> DesktopMusicWidget::HandlePage(ui::PageCommand command) {
+std::optional<std::wstring> DesktopMusicWidget::HandlePage(ui::PageCommand command, HWND owner) {
     switch (command) {
     case ui::PageCommand::Ready: return State();
     case ui::PageCommand::WidgetResetAppearance: return session_.ResetAppearance();
@@ -31,6 +31,12 @@ std::optional<std::wstring> DesktopMusicWidget::HandlePage(ui::PageCommand comma
         return session_.HandleMessage(LR"({"version":1,"scope":"music-desktop","action":"setStyle","value":2})");
     case ui::PageCommand::MusicStyleVinylCompact:
         return session_.HandleMessage(LR"({"version":1,"scope":"music-desktop","action":"setStyle","value":3})");
+    case ui::PageCommand::MusicStyleVinylCustom:
+        return session_.HandleMessage(LR"({"version":1,"scope":"music-desktop","action":"setStyle","value":4})");
+    case ui::PageCommand::MusicCustomCenterChoose:
+        return session_.ChooseCustomCenter(owner);
+    case ui::PageCommand::MusicCustomCenterClear:
+        return session_.ClearCustomCenter();
     case ui::PageCommand::MusicWidgetEnable:
         return session_.HandleMessage(LR"({"version":1,"scope":"music-desktop","action":"setEnabled","value":true})");
     case ui::PageCommand::MusicWidgetDisable:
@@ -40,7 +46,7 @@ std::optional<std::wstring> DesktopMusicWidget::HandlePage(ui::PageCommand comma
 }
 
 std::optional<std::wstring> DesktopMusicWidget::SetMaterial(std::string material) {
-    if (material != "liquid-glass" && material != "frosted-glass") return {};
+    if (material != "none" && material != "liquid-glass" && material != "frosted-glass") return {};
     return session_.HandleMessage(LR"({"version":1,"scope":"music-desktop","action":"setMaterial","value":")" +
         std::wstring(material.begin(), material.end()) + LR"("})");
 }

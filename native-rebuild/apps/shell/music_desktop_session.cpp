@@ -4,8 +4,10 @@
 #include "core/widget/widget_preferences_store.h"
 #include "platform/windows/local_settings_file_store.h"
 #include "platform/windows/music_desktop_controls.h"
+#include "platform/windows/text_util.h"
 #include "vendor/nlohmann/json.hpp"
 
+#include <shobjidl.h>
 #include <algorithm>
 #include <set>
 #include <utility>
@@ -64,13 +66,14 @@ std::optional<Message> Parse(const std::wstring& input) {
         }
         if (json["action"] == "setStyle" && json.size() == 4 && json.contains("value")) {
             const auto& value = json["value"];
-            if (!value.is_number_integer() || value < 1 || value > 3) return {};
+            if (!value.is_number_integer() || value < 1 || value > 4) return {};
             Message message{Message::Action::Style};
             message.scale = value.get<int>();
             return message;
         }
         if (json["action"] == "setMaterial" && json.size() == 4 && json.contains("value")) {
             const auto& value = json["value"];
+            if (value == "none") return Message{Message::Action::Material, false, WidgetAction::Transparent};
             if (value == "liquid-glass") return Message{Message::Action::Material, false, WidgetAction::Liquid};
             if (value == "frosted-glass") return Message{Message::Action::Material, false, WidgetAction::Frosted};
             if (value == "acrylic") return Message{Message::Action::Material, false, WidgetAction::Acrylic};
@@ -95,6 +98,68 @@ const char* LoadStatus(widget::LoadState state) {
     return "failed";
 }
 
+std::wstring LoadCenterPath(settings::IFileStore& files, const std::string& path) {
+    std::string text;
+    if (path.empty() || !files.ReadBounded(path, 8192, text)) return {};
+    const auto json = Json::parse(text, nullptr, false);
+    if (!json.is_object()) return {};
+    const auto version = json.find("version");
+    const auto value = json.find("path");
+    if (version == json.end() || !version->is_number_integer() || *version != 1 ||
+        value == json.end() || !value->is_string()) return {};
+    const auto wide = text::Wide(value->get<std::string>());
+    if (wide.empty() || wide.size() > 32767 || wide.find(L'\0') != std::wstring::npos) return {};
+    return wide;
+}
+
+bool SaveCenterPath(settings::IFileStore& files, const std::string& path, const std::wstring& value) {
+    if (path.empty()) return true;
+    if (value.empty()) {
+        files.Remove(path);
+        return true;
+    }
+    const auto utf8 = text::Utf8(value);
+    if (utf8.empty()) return false;
+    const auto text = Json{{"version", 1}, {"path", utf8}}.dump();
+    const auto pending = path + ".tmp";
+    if (files.Write(pending, text) && files.Rename(pending, path)) return true;
+    files.Remove(pending);
+    return false;
+}
+
+std::string BasenameUtf8(const std::wstring& path) {
+    if (path.empty()) return {};
+    const auto slash = path.find_last_of(L"\\/");
+    const auto name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    return text::Utf8(name);
+}
+
+std::optional<std::wstring> ChooseCenterImageFile(HWND owner) {
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
+        return {};
+    const COMDLG_FILTERSPEC filters[]{
+        {L"图片文件", L"*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.heif"}};
+    std::optional<std::wstring> chosen;
+    if (SUCCEEDED(dialog->SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM |
+            FOS_DONTADDTORECENT | FOS_NOCHANGEDIR)) &&
+        SUCCEEDED(dialog->SetFileTypes(1, filters)) &&
+        SUCCEEDED(dialog->SetTitle(L"选择唱片中心图片")) &&
+        SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                chosen = path;
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return chosen;
+}
+
 } // namespace
 
 struct MusicDesktopSession::Impl {
@@ -102,6 +167,7 @@ struct MusicDesktopSession::Impl {
          std::function<void()> openSettings)
         : options(std::move(options)), commandHandler(std::move(commandHandler)),
           openSettings(std::move(openSettings)),
+          centerPath(this->options.path.empty() ? std::string{} : this->options.path + ".center"),
           store(this->options.files ? *this->options.files : localFiles, MusicDesktopControls::Limits),
           controls(instance, [this](const auto& command) {
               if (stopped || this->options.verification || !this->commandHandler) return;
@@ -118,6 +184,22 @@ struct MusicDesktopSession::Impl {
             Apply(WithStyle(prefs, style), true);
             NotifyChanged();
         });
+        controls.SetCustomCenterHandlers(
+            [this](HWND owner) {
+                if (stopped || applying || !restored) return;
+                ChooseCustomCenter(owner);
+                NotifyChanged();
+            },
+            [this] {
+                if (stopped || applying || !restored) return;
+                ClearCustomCenter();
+                NotifyChanged();
+            },
+            [this](const std::wstring& dropped) {
+                if (stopped || applying || !restored) return;
+                SetCustomCenterImage(dropped);
+                NotifyChanged();
+            });
         notifiedState = State();
     }
 
@@ -192,6 +274,9 @@ struct MusicDesktopSession::Impl {
             load = widget::LoadState::Failed;
         }
         if (load == widget::LoadState::Failed) error = "load";
+        auto& files = options.files ? *options.files : localFiles;
+        customCenterPath = LoadCenterPath(files, centerPath);
+        controls.SetCustomCenterImage(customCenterPath);
         bool mediaOk = true;
         if (!options.verification && options.mediaControls) {
             mediaOk = SUCCEEDED(controls.EnableSystemMediaControls());
@@ -267,6 +352,7 @@ struct MusicDesktopSession::Impl {
         case WidgetAction::Liquid:
         case WidgetAction::Frosted:
         case WidgetAction::Acrylic:
+        case WidgetAction::Transparent:
             // The controls already applied the native action. prefs stays the
             // last committed value until persistence succeeds, for rollback.
             Apply(value);
@@ -289,7 +375,8 @@ struct MusicDesktopSession::Impl {
             if (stopped || applying || !restored) return;
             const auto request = materialSelection;
             if (request) request({NativeMaterialTarget::MusicDesktop, material == WidgetAction::Frosted,
-                                  {}, source, material == WidgetAction::Acrylic});
+                                  {}, source, material == WidgetAction::Acrylic,
+                                  material == WidgetAction::Transparent});
         });
     }
 
@@ -298,10 +385,42 @@ struct MusicDesktopSession::Impl {
             !request.id.empty() || !request.source || !IsWindow(request.source) ||
             controls.Handle() != request.source || !controls.Visible()) return {};
         auto next = prefs;
-        next.frosted = request.frosted && !request.acrylic;
-        next.acrylic = request.acrylic;
+        next.transparent = request.transparent;
+        next.frosted = !request.transparent && request.frosted && !request.acrylic;
+        next.acrylic = !request.transparent && request.acrylic;
         const bool saved = Apply(next);
         return State(true, saved);
+    }
+
+    std::wstring SetCustomCenterImage(std::wstring path) {
+        if (stopped || applying || !restored) return State(true, false);
+        if (!path.empty() && !MusicDesktopControls::IsValidCustomCenterImage(path)) {
+            error = "image";
+            return State(true, false);
+        }
+        auto& files = options.files ? *options.files : localFiles;
+        if (!SaveCenterPath(files, centerPath, path)) {
+            error = "save";
+            return State(true, false);
+        }
+        customCenterPath = std::move(path);
+        controls.SetCustomCenterImage(customCenterPath);
+        error.clear();
+        return State(true, true);
+    }
+
+    std::wstring ChooseCustomCenter(HWND owner) {
+        if (stopped || applying || !restored) return State(true, false);
+        const auto chosen = options.pickCenterImage ? options.pickCenterImage(owner) : ChooseCenterImageFile(owner);
+        if (!chosen) {
+            if (error == "image") error.clear();
+            return State(false, false);
+        }
+        return SetCustomCenterImage(*chosen);
+    }
+
+    std::wstring ClearCustomCenter() {
+        return SetCustomCenterImage(L"");
     }
 
     std::wstring State(bool applied = false, bool saved = false) const {
@@ -314,9 +433,11 @@ struct MusicDesktopSession::Impl {
         const auto text = Json{
             {"version", 1}, {"type", "music-desktop-state"},
             {"enabled", prefs.enabled}, {"running", Running()}, {"stopped", stopped},
-            {"locked", prefs.locked}, {"material", prefs.acrylic ? "acrylic" : prefs.frosted ? "frosted-glass" : "liquid-glass"},
+            {"locked", prefs.locked}, {"material", prefs.transparent ? "none" : prefs.acrylic ? "acrylic" : prefs.frosted ? "frosted-glass" : "liquid-glass"},
             {"width", prefs.width}, {"height", prefs.height},
             {"style", std::to_string(prefs.style)},
+            {"customCenter", !customCenterPath.empty()},
+            {"customCenterName", BasenameUtf8(customCenterPath)},
 #ifdef LUME_SYSTEM_MEDIA_ONLY
             {"scale", std::clamp(widget::ScalePercent(prefs, MusicDesktopControls::StyleWidth(prefs.style),
                 MusicDesktopControls::StyleHeight(prefs.style)), 80, 180)},
@@ -325,9 +446,9 @@ struct MusicDesktopSession::Impl {
             {"error", error.empty() && mediaFailed ? "smtc" : error},
             {"smtc", {{"registered", registered}, {"status", mediaStatus}}},
             {"result", applied ? "applied" : "snapshot"}, {"saved", saved}
-        }.dump();
-        // Only fixed ASCII fields/enums and numbers are exposed, never paths,
-        // source URIs, metadata, HRESULTs or exception messages.
+        }.dump(-1, ' ', true);
+        // Only fixed ASCII fields/enums and numbers (plus ASCII-escaped basename)
+        // are exposed, never full paths, source URIs, metadata, HRESULTs or exception messages.
         return {text.begin(), text.end()};
     }
 
@@ -352,9 +473,11 @@ struct MusicDesktopSession::Impl {
             const auto request = materialSelection;
             if (request && controls.Visible()) {
                 request({NativeMaterialTarget::MusicDesktop, message->material == WidgetAction::Frosted,
-                         {}, controls.Handle(), message->material == WidgetAction::Acrylic});
+                         {}, controls.Handle(), message->material == WidgetAction::Acrylic,
+                         message->material == WidgetAction::Transparent});
                 return std::wstring{}; // The material dispatcher owns the reply.
             }
+            next.transparent = message->material == WidgetAction::Transparent;
             next.frosted = message->material == WidgetAction::Frosted;
             next.acrylic = message->material == WidgetAction::Acrylic;
         }
@@ -373,6 +496,8 @@ struct MusicDesktopSession::Impl {
     CommandHandler commandHandler;
     std::function<void()> openSettings;
     NativeMaterialSelectionHandler materialSelection;
+    std::string centerPath;
+    std::wstring customCenterPath;
     platform::windows::LocalSettingsFileStore localFiles;
     widget::PreferencesStore store;
     widget::Preferences prefs = widget::Defaults(MusicDesktopControls::Limits);
@@ -428,6 +553,21 @@ std::wstring MusicDesktopSession::ResetAppearance() {
 std::optional<std::wstring> MusicDesktopSession::HandleMessage(const std::wstring& message) {
     auto result = impl_->HandleMessage(message);
     if (result) impl_->NotifyChanged();
+    return result;
+}
+std::wstring MusicDesktopSession::ChooseCustomCenter(HWND owner) {
+    auto result = impl_->ChooseCustomCenter(owner);
+    impl_->NotifyChanged();
+    return result;
+}
+std::wstring MusicDesktopSession::ClearCustomCenter() {
+    auto result = impl_->ClearCustomCenter();
+    impl_->NotifyChanged();
+    return result;
+}
+std::wstring MusicDesktopSession::SetCustomCenterImage(std::wstring path) {
+    auto result = impl_->SetCustomCenterImage(std::move(path));
+    impl_->NotifyChanged();
     return result;
 }
 std::wstring MusicDesktopSession::State() const { return impl_->State(); }

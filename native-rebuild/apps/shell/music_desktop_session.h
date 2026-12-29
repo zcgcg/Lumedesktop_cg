@@ -34,6 +34,8 @@ struct MusicDesktopSessionOptions {
     std::uint32_t glassScope = 0;
     // 新建音乐 in the widget's right-click menu.
     std::function<void()> create = {};
+    // Optional deterministic file chooser for tests. Production uses IFileOpenDialog.
+    std::function<std::optional<std::wstring>(HWND)> pickCenterImage = {};
 };
 
 class MusicDesktopSession final {
@@ -67,6 +69,9 @@ public:
     // Invalid/unrelated messages return nullopt without side effects.
     // Call Restore before changes. State/snapshot remain available after stop.
     std::optional<std::wstring> HandleMessage(const std::wstring&);
+    std::wstring ChooseCustomCenter(HWND owner);
+    std::wstring ClearCustomCenter();
+    std::wstring SetCustomCenterImage(std::wstring path);
     std::wstring ResetAppearance();
     std::wstring State() const;
     // Whether the saved preferences have the widget on the desktop.

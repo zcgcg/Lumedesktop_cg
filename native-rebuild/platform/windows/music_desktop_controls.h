@@ -56,9 +56,10 @@ public:
     using WidgetHandler = std::function<void(WidgetAction, const widget::Preferences&)>;
     using MaterialHandler = std::function<void(WidgetAction, HWND source)>;
     using WakeHandler = std::function<void()>;
-    static constexpr auto Limits = widget::DesktopWidgetLimits({400, 190, 152, 152, 720, 720, false, false, 3});
+    static constexpr auto Limits = widget::DesktopWidgetLimits({400, 190, 152, 152, 720, 720, false, false, 4});
     static constexpr int StyleWidth(int style) { return style == 2 ? 190 : 400; }
     static constexpr int StyleHeight(int) { return 190; }
+    static bool IsValidCustomCenterImage(const std::wstring& path);
 
     // All public calls and destruction belong to the constructing UI thread.
     // The parent initializes COM, owns persistence and keeps callbacks short.
@@ -80,6 +81,9 @@ public:
     // Clearing the handler restores standalone/isolated controls behavior.
     void SetMaterialSelectionHandler(MaterialHandler);
     void SetStyleSelectionHandler(std::function<void(int)>);
+    void SetCustomCenterImage(std::wstring path);
+    void SetCustomCenterHandlers(std::function<void(HWND)> choose, std::function<void()> clear,
+                                 std::function<void(const std::wstring&)> drop);
     bool Show();
     void Hide(); // Releases widget/material/decoded cover, not playback or SMTC.
     bool Visible() const;

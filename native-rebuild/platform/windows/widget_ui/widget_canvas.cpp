@@ -210,6 +210,38 @@ void WidgetCanvas::GradientText(const std::wstring& text,WidgetRect r,float size
            collection.value,gradient.Put())))return;
     s.target->DrawText(text.data(),static_cast<UINT32>(text.size()),format,Rect(r),gradient.value,D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
+void WidgetCanvas::ColorGradientText(const std::wstring& text,WidgetRect r,float size,
+                                     std::uint32_t startRgb,std::uint32_t midRgb,std::uint32_t endRgb,
+                                     float alpha,WidgetTextWeight weight,WidgetTextAlign align,
+                                     float shadowAlpha){
+    auto& s=*state_;
+    if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0||
+       !std::isfinite(alpha)||alpha<=0)return;
+    const auto format=s.Format(size,weight,align,text);if(!format)return;
+    const float clampedAlpha=std::clamp(alpha,0.f,1.f);
+    if(shadowAlpha>0&&std::isfinite(shadowAlpha)){
+        s.Color(0,std::clamp(shadowAlpha,0.f,1.f)*clampedAlpha);
+        auto shadow=r;shadow.y+=1;
+        s.target->DrawText(text.data(),static_cast<UINT32>(text.size()),format,Rect(shadow),s.brush.value,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+    const float measured=MeasureText(text,size,weight);
+    const float span=std::max(1.f,std::min(r.width,measured>0?measured:r.width));
+    float x0=r.x;
+    if(align==WidgetTextAlign::Center)x0=r.x+(r.width-span)*.5f;
+    else if(align==WidgetTextAlign::Right)x0=r.x+r.width-span;
+    const float x1=x0+span;
+    const float y0=r.y+r.height*.2f,y1=r.y+r.height*.85f;
+    const D2D1_GRADIENT_STOP stops[]{
+        {0.f,D2D1::ColorF(startRgb,clampedAlpha)},
+        {.52f,D2D1::ColorF(midRgb,clampedAlpha)},
+        {1.f,D2D1::ColorF(endRgb,clampedAlpha)}};
+    Com<ID2D1GradientStopCollection> collection;Com<ID2D1LinearGradientBrush> gradient;
+    if(FAILED(s.target->CreateGradientStopCollection(stops,3,collection.Put()))||
+       FAILED(s.target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
+           D2D1::Point2F(x0,y0),D2D1::Point2F(x1,y1)),
+           collection.value,gradient.Put())))return;
+    s.target->DrawText(text.data(),static_cast<UINT32>(text.size()),format,Rect(r),gradient.value,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
 void WidgetCanvas::SerifText(const std::wstring& text,WidgetRect r,float size,std::uint32_t rgb,float alpha,WidgetTextWeight weight,WidgetTextAlign align){
     auto& s=*state_;if(!s.drawing||text.empty()||r.width<=0||r.height<=0||!std::isfinite(size)||size<=0)return;
     const auto format=s.Format(size,weight,align,text,true);if(!format)return;

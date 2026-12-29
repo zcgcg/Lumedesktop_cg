@@ -33,6 +33,11 @@ public:
     void GradientText(const std::wstring&,WidgetRect,float size,std::uint32_t rgb,
                       float topAlpha,float bottomAlpha,WidgetTextWeight,
                       WidgetTextAlign align=WidgetTextAlign::Center);
+    void ColorGradientText(const std::wstring&,WidgetRect,float size,
+                           std::uint32_t startRgb,std::uint32_t midRgb,std::uint32_t endRgb,
+                           float alpha=1.f,WidgetTextWeight weight=WidgetTextWeight::Normal,
+                           WidgetTextAlign align=WidgetTextAlign::Left,
+                           float shadowAlpha=.22f);
     // An explicit print face for paper-style widgets; ordinary UI text keeps
     // the existing font policy and format/measurement caches.
     void SerifText(const std::wstring&,WidgetRect,float size,std::uint32_t rgb,
